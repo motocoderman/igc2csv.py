@@ -42,6 +42,10 @@ pilots' files:
   left out of the glide averages.
 * **Best climb**: the best whole thermal (at least 60 s long) and the best 60 s of climb while circling.
 
+Only the mandatory parts of the file are needed: the date header and the fixed fields of each B-record. Fixes
+flagged `V` (no valid GPS position) are skipped. A file with no date, fewer than 10 valid fixes or no altitude
+gets a one-line error.
+
 Results agree closely for fixes 1–4 s apart. At 10 s the track can't show turns reliably, and the script warns
 about any file logged at more than 5 s.
 
