@@ -7,7 +7,7 @@ import os
 from collections import deque
 from datetime import datetime, timedelta
 
-__version__ = "1.2"
+__version__ = "1.3"
 
 # A timestamp earlier than the previous record by more than this is treated as a
 # UTC midnight crossing. Smaller backward steps (e.g. a K-record stamped a second
@@ -228,7 +228,7 @@ def igc2csv(igc_file, csv_file_b=None, csv_file_k=None, wind_window=DEFAULT_WIND
                 flight_date = parse_hfdte(line)
 
     if not flight_date:
-        raise ValueError("No HFDTE or HFDTEDATE record found in IGC file")
+        raise ValueError("no flight date (HFDTE or HFDTEDATE header); the IGC spec requires one")
 
     # Second pass: parse B- and K-records
     b_count = 0
@@ -364,7 +364,9 @@ def igc2csv(igc_file, csv_file_b=None, csv_file_k=None, wind_window=DEFAULT_WIND
             f"Wind: {wind_count} readings ({wind_fields[0]}/{wind_fields[1]}) vector-averaged over a "
             f"trailing {wind_window:g} s window → columns {AVG_DIR_COL} (deg), {AVG_SPEED_COL} (kt)."
         )
-    elif wind_fields and k_count > 0:
+    elif not extensions_k or k_count == 0:
+        print("No wind data: the file has no K-records, so no averaged wind columns were written.")
+    elif wind_fields:
         print(
             f"No suitable wind data: K-records define {wind_fields[0]}/{wind_fields[1]} but contain no "
             f"valid readings, so the {AVG_DIR_COL}/{AVG_SPEED_COL} columns are empty."
@@ -434,7 +436,11 @@ def main():
     )
 
     args = parser.parse_args()
-    igc2csv(args.igc_file, args.csv_file_b, args.csv_file_k, wind_window=args.wind_window)
+    try:
+        igc2csv(args.igc_file, args.csv_file_b, args.csv_file_k, wind_window=args.wind_window)
+    except (OSError, ValueError) as e:
+        detail = e.strerror if isinstance(e, OSError) and e.strerror else e
+        parser.exit(1, f"{parser.prog}: error: {args.igc_file}: {detail}\n")
 
 
 if __name__ == "__main__":

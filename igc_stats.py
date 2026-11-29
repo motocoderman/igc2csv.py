@@ -13,6 +13,8 @@ Flight
   landing is the end of the last such 10 s stretch.
 
 Altitude
+  Only the date header and the fixed B-record fields are used; fixes flagged V
+  (no valid GPS position) are skipped.
   Pressure altitude, unless the file has none (or you pass --gps). All gains and
   losses are NET: end altitude minus start altitude of a thermal or glide. They
   never add up fix-to-fix changes, so altimeter noise and logging interval don't
@@ -41,9 +43,10 @@ Best climb
 import argparse
 import math
 import statistics
+import sys
 from datetime import datetime, timedelta
 
-__version__ = "1.0"
+__version__ = "1.1"
 
 M_TO_FT = 3.28084
 MS_TO_KT = 1.0 / 0.514444
@@ -88,6 +91,7 @@ def header_value(line):
 def read_igc(path, use_gps=False):
     info = {"date": None, "pilot": "", "glider": "", "registration": "", "logger": "", "tz_hours": None}
     raw = []  # (t, lat, lon, pressure_alt, gps_alt)
+    info["invalid_fixes"] = 0
     events = {}
     last_t = None
     day_offset = 0
@@ -111,8 +115,16 @@ def read_igc(path, use_gps=False):
                     info["tz_hours"] = float(header_value(line))
                 except ValueError:
                     pass
-            elif line.startswith("B") and len(line) >= 35 and line[24] in "AV":
-                t = int(line[1:3]) * 3600 + int(line[3:5]) * 60 + int(line[5:7])
+            elif line.startswith("B") and len(line) >= 35:
+                # Validity flag: A = 3D fix; V = 2D or no GPS fix, so the position
+                # can't be trusted. Skip V fixes (and anything malformed).
+                if line[24] != "A":
+                    info["invalid_fixes"] += 1
+                    continue
+                try:
+                    t = int(line[1:3]) * 3600 + int(line[3:5]) * 60 + int(line[5:7])
+                except ValueError:
+                    continue
                 if last_t is not None and (last_t - (t + day_offset)) > ROLLOVER_THRESHOLD_S:
                     day_offset += 86400
                 t += day_offset
@@ -136,11 +148,16 @@ def read_igc(path, use_gps=False):
                     events["release_ts"] = parts[1]
 
     if info["date"] is None:
-        raise ValueError("No HFDTE / HFDTEDATE record found")
+        raise ValueError("no flight date (HFDTE or HFDTEDATE header); the IGC spec requires one")
     if len(raw) < 10:
-        raise ValueError("Too few B-records to analyse")
+        raise ValueError(f"only {len(raw)} valid B-record fixes (validity flag A); need at least 10")
 
     has_pressure = any(r[3] != 0 for r in raw)
+    has_gps = any(r[4] != 0 for r in raw)
+    if not has_pressure and not has_gps:
+        raise ValueError("pressure and GPS altitude are zero in every fix, so there is no altitude to use")
+    if use_gps and not has_gps:
+        raise ValueError("--gps given, but GPS altitude is zero in every fix")
     if use_gps or not has_pressure:
         info["altitude_source"] = "GPS" + ("" if use_gps else " (file has no pressure altitude)")
         fixes = [Fix(t, la, lo, g) for t, la, lo, p, g in raw]
@@ -400,6 +417,8 @@ def summarise(path, args):
     if interval > COARSE_INTERVAL_S:
         p(f"  WARNING: fixes are {interval:g} s apart; circling detection is unreliable above {COARSE_INTERVAL_S:g} s.")
     p(f"  Altitude        {info['altitude_source']}")
+    if info["invalid_fixes"]:
+        p(f"  Skipped         {info['invalid_fixes']} fix(es) flagged V (no valid GPS position)")
     p()
     p(f"  Takeoff         {clock(fixes[0].t, tz)} {tz_label}  ({off_src})")
     p(f"  Landing         {clock(fixes[-1].t, tz)} {tz_label}  ({land_src})")
@@ -539,10 +558,18 @@ def main():
     parser.add_argument("-v", "--version", action="version", version=f"%(prog)s {__version__}")
     args = parser.parse_args()
 
+    failed = 0
     for k, path in enumerate(args.igc_file):
         if k:
             print("\n" + "=" * 78 + "\n")
-        summarise(path, args)
+        try:
+            summarise(path, args)
+        except (OSError, ValueError) as e:
+            failed += 1
+            print(f"{parser.prog}: error: {path}: {e.strerror if isinstance(e, OSError) and e.strerror else e}",
+                  file=sys.stderr)
+    if failed:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
