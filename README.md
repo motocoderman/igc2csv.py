@@ -4,6 +4,22 @@ for B-Records and J-Record defined added fields for K-Records. CSV versions of B
 output to different files. Timestamps convert to ISO Date-times (UTC)), and assume the availability 
 of an HFDTEDATE: record in the IGC file.
 
+## Averaged wind
+If the J-record defines wind direction (`WDI`) and wind speed (`WVE`, or `WSP` as current LXNav firmware
+writes it), two columns are added to the K-Records CSV:
+
+* `avg_wind_dir`: vector-averaged wind direction, degrees
+* `avg_wind_kt`: vector-averaged wind speed, knots
+
+The average covers a trailing window of time (20 seconds by default), not a fixed number of records, so
+gaps in K-Record logging don't stretch the window. Change it with `-w`/`--wind-window`:
+
+    python3 igc2csv.py -w 30 flight.igc
+
+Field scaling comes from the field width in the J-record: 3 digits are whole degrees or km/h, and each
+extra digit is a decimal place (LXNav's 5-digit speed is hundredths of a km/h). If the file has no
+usable wind data, the script says so at the end of its run.
+
 # wind_average.py
 In the case of LXNav LX90xx glide computers, as of March 2025, the K-Records contain HAWK instantaneous winds
 if HAWK is activated. This was according to Uros at LXNav. The "wind_average.py" script in the "LXNav Specific"

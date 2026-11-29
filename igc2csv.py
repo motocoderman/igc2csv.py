@@ -2,10 +2,24 @@
 
 import csv
 import argparse
+import math
 import os
+from collections import deque
 from datetime import datetime, timedelta
 
-__version__ = "1.0"
+__version__ = "1.1"
+
+DEFAULT_WIND_WINDOW = 20.0  # seconds
+
+# J-record codes for wind. WDI and WVE are the IGC-standard codes; LXNav
+# firmware since about 2025 writes the speed as WSP instead of WVE.
+WIND_DIR_CODE = "WDI"
+WIND_SPEED_CODES = ("WVE", "WSP")
+
+KMH_PER_KT = 1.852
+
+AVG_DIR_COL = "avg_wind_dir"
+AVG_SPEED_COL = "avg_wind_kt"
 
 
 def parse_lat_lon(lat_str, lat_dir, lon_str, lon_dir):
@@ -103,7 +117,84 @@ def clean_extension_value(value: str):
         return value
 
 
-def igc2csv(igc_file, csv_file_b=None, csv_file_k=None):
+def field_divisor(start, end):
+    """
+    Scale factor for a numeric IGC field from its width.
+
+    The IGC base width for WDI (degrees) and WVE (km/h) is 3 digits; each extra
+    digit is one decimal place. For example, LXNav writes wind speed as 5 digits,
+    meaning hundredths of a km/h.
+    """
+    width = end - start + 1
+    return 10 ** max(0, width - 3)
+
+
+def find_wind_fields(extensions_k):
+    """
+    Return (dir_code, speed_code) when the K-records carry wind direction and
+    speed, otherwise None.
+    """
+    if WIND_DIR_CODE not in extensions_k:
+        return None
+    for code in WIND_SPEED_CODES:
+        if code in extensions_k:
+            return WIND_DIR_CODE, code
+    return None
+
+
+def read_scaled(line, start, end):
+    """Read a numeric field and apply width scaling; None if blank/invalid."""
+    if end >= len(line):
+        return None
+    raw = line[start : end + 1].strip()
+    if not raw.isdigit():
+        return None
+    return int(raw) / field_divisor(start, end)
+
+
+class RollingWindAverage:
+    """
+    Trailing, time-based vector average of wind.
+
+    Each reading becomes an (east, north) vector. Readings are kept while
+    they are less than `window_s` seconds older than the newest one, so a
+    20 s window at 1 Hz averages 20 readings. Gaps in logging are handled
+    because the window is based on time, not on row count.
+    """
+
+    def __init__(self, window_s):
+        self.window = timedelta(seconds=window_s)
+        self.samples = deque()  # (datetime, u_east, v_north)
+        self.sum_u = 0.0
+        self.sum_v = 0.0
+
+    def add(self, dt, direction_deg, speed):
+        theta = math.radians(direction_deg)
+        u = speed * math.sin(theta)
+        v = speed * math.cos(theta)
+        self.samples.append((dt, u, v))
+        self.sum_u += u
+        self.sum_v += v
+
+    def average(self, now):
+        """Return (direction_deg, speed) over the window ending at `now`, or None."""
+        while self.samples and now - self.samples[0][0] >= self.window:
+            _, u, v = self.samples.popleft()
+            self.sum_u -= u
+            self.sum_v -= v
+        if not self.samples:
+            # Reset the running sums so floating-point drift can't build up
+            self.sum_u = self.sum_v = 0.0
+            return None
+        n = len(self.samples)
+        u_avg = self.sum_u / n
+        v_avg = self.sum_v / n
+        speed = math.hypot(u_avg, v_avg)
+        direction = math.degrees(math.atan2(u_avg, v_avg)) % 360.0
+        return direction, speed
+
+
+def igc2csv(igc_file, csv_file_b=None, csv_file_k=None, wind_window=DEFAULT_WIND_WINDOW):
     extensions_b = {}
     extensions_k = {}
     flight_date = None
@@ -149,9 +240,14 @@ def igc2csv(igc_file, csv_file_b=None, csv_file_k=None):
         # K-record setup (only if J-records exist)
         writer_k = None
         outfile_k = None
+        wind_fields = find_wind_fields(extensions_k)
+        wind_avg = RollingWindAverage(wind_window) if wind_fields else None
+        wind_count = 0
         if extensions_k:
             outfile_k = open(csv_file_k, "w", newline="")
             fieldnames_k = ["date"] + list(extensions_k.keys())
+            if wind_fields:
+                fieldnames_k += [AVG_DIR_COL, AVG_SPEED_COL]
             writer_k = csv.DictWriter(outfile_k, fieldnames=fieldnames_k, quoting=csv.QUOTE_MINIMAL)
             writer_k.writeheader()
 
@@ -172,8 +268,9 @@ def igc2csv(igc_file, csv_file_b=None, csv_file_k=None):
                 lat_dir = line[14]
                 lon_str = line[15:23]
                 lon_dir = line[23]
-                gps_alt_raw = line[25:30]
-                pres_alt_raw = line[30:35]
+                # IGC B-record: ...V PPPPP GGGGG (pressure altitude first, then GNSS altitude)
+                pres_alt_raw = line[25:30]
+                gps_alt_raw = line[30:35]
 
                 gps_alt = clean_extension_value(gps_alt_raw)
                 pres_alt = clean_extension_value(pres_alt_raw)
@@ -228,6 +325,21 @@ def igc2csv(igc_file, csv_file_b=None, csv_file_k=None):
                     raw_val = line[start : end + 1] if end < len(line) else ""
                     row[code] = clean_extension_value(raw_val)
 
+                if wind_avg:
+                    dir_code, speed_code = wind_fields
+                    direction = read_scaled(line, *extensions_k[dir_code])
+                    speed_kmh = read_scaled(line, *extensions_k[speed_code])
+                    if direction is not None and speed_kmh is not None and direction <= 360:
+                        wind_avg.add(dt, direction, speed_kmh / KMH_PER_KT)
+                        wind_count += 1
+                    avg = wind_avg.average(dt)
+                    if avg:
+                        row[AVG_DIR_COL] = round(avg[0], 1)
+                        row[AVG_SPEED_COL] = round(avg[1], 2)
+                    else:
+                        row[AVG_DIR_COL] = ""
+                        row[AVG_SPEED_COL] = ""
+
                 writer_k.writerow(row)
                 k_count += 1
 
@@ -240,6 +352,33 @@ def igc2csv(igc_file, csv_file_b=None, csv_file_k=None):
         print(f"Conversion complete! {b_count} B-records → {csv_file_b}, {k_count} K-records → {csv_file_k}")
     else:
         print(f"Conversion complete! {b_count} B-records → {csv_file_b}, no K-records found.")
+
+    # Wind summary
+    if wind_count > 0:
+        print(
+            f"Wind: {wind_count} readings ({wind_fields[0]}/{wind_fields[1]}) vector-averaged over a "
+            f"trailing {wind_window:g} s window → columns {AVG_DIR_COL} (deg), {AVG_SPEED_COL} (kt)."
+        )
+    elif wind_fields and k_count > 0:
+        print(
+            f"No suitable wind data: K-records define {wind_fields[0]}/{wind_fields[1]} but contain no "
+            f"valid readings, so the {AVG_DIR_COL}/{AVG_SPEED_COL} columns are empty."
+        )
+    else:
+        print(
+            "No suitable wind data: K-records don't carry wind direction (WDI) and speed "
+            f"({'/'.join(WIND_SPEED_CODES)}), so no averaged wind columns were written."
+        )
+
+
+def positive_float(value):
+    try:
+        f = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{value!r} is not a number")
+    if not f > 0 or math.isinf(f):
+        raise argparse.ArgumentTypeError(f"window must be a positive number of seconds, got {value}")
+    return f
 
 
 def main():
@@ -270,6 +409,19 @@ def main():
     )
 
     parser.add_argument(
+        "-w",
+        "--wind-window",
+        type=positive_float,
+        default=DEFAULT_WIND_WINDOW,
+        metavar="SECONDS",
+        help=(
+            f"Length of the trailing window for the vector-averaged wind columns, in seconds "
+            f"(default: {DEFAULT_WIND_WINDOW:g}). Used only when the K-records carry "
+            f"WDI plus {' or '.join(WIND_SPEED_CODES)}."
+        ),
+    )
+
+    parser.add_argument(
         "-v",
         "--version",
         action="version",
@@ -277,7 +429,7 @@ def main():
     )
 
     args = parser.parse_args()
-    igc2csv(args.igc_file, args.csv_file_b, args.csv_file_k)
+    igc2csv(args.igc_file, args.csv_file_b, args.csv_file_k, wind_window=args.wind_window)
 
 
 if __name__ == "__main__":
