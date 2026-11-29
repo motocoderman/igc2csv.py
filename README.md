@@ -37,12 +37,20 @@ pilots' files:
 * **Circling**: the track turns at least 360° in one direction within 60 s (`--circle-time`), trimmed so it
   holds no straight flight. Circling less than 30 s apart counts as one thermal (`--join-gap`). A thermal is
   *mixed* if it has at least one full turn each way, and *losing* if it ends lower than it started.
-* **Glides**: from the end of one thermal to the start of the next. Distance is the straight line from start to
-  end; L/D is that distance over the net height lost. The launch and the final glide are listed separately and
+* **Engine runs**: if the I-record declares `ENL` (engine noise) or `MOP` (means of propulsion), the engine counts
+  as running while either reads 500 or more out of 999 (`--engine-level`) for at least 30 s. Readings less than
+  10 s apart are joined. Short bursts from a winch launch, cable release or landing roll don't count. A climb
+  under power is never a thermal or the best climb. Without ENL or MOP the summary says engine runs can't be
+  detected.
+* **Glides**: from the end of one thermal or engine run to the start of the next, if at least 30 s long.
+  Distance, speed and L/D are given two ways: along the straight line from start to end (progress made), and
+  along the track flown (every fix-to-fix leg, wiggles included, which is what SeeYou appears to use). L/D is
+  distance over the net height lost. The launch and the final glide are listed separately and
   left out of the glide averages.
 * **Best climb**: the best whole thermal (at least 60 s long) and the best 60 s of climb while circling.
 
-Only the mandatory parts of the file are needed: the date header and the fixed fields of each B-record. Fixes
+Only the mandatory parts of the file are needed: the date header and the fixed fields of each B-record (engine
+detection also needs ENL or MOP). Fixes
 flagged `V` (no valid GPS position) are skipped. A file with no date, fewer than 10 valid fixes or no altitude
 gets a one-line error.
 

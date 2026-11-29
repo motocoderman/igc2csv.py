@@ -23,17 +23,29 @@ Altitude
 Circling
   A fix is circling when it lies inside a stretch of at most 60 s in which the
   track turns through 360 degrees or more in one direction (--circle-time),
-  trimmed at both ends so it holds no straight flight. Circling stretches less than 30 s apart are joined into one thermal
-  (--join-gap). A thermal is "mixed" if it includes at least one full turn each
+  trimmed at both ends so it holds no straight flight. Circling stretches less
+  than 30 s apart are joined into one thermal (--join-gap). A thermal is "mixed" if it includes at least one full turn each
   way; otherwise it is left or right. A thermal with a net altitude loss counts
   as "losing" (circling in sink).
 
+Engine runs
+  Needs an ENL (engine noise) or MOP (means of propulsion) B-record extension,
+  declared in the I-record; without one the summary says engine runs can't be
+  detected. The engine is running while ENL or MOP is at least 500 (of 999,
+  --engine-level). Readings closer than 10 s are joined, and a run must last at
+  least 30 s, so short noise (winch launch, cable release, landing roll) doesn't
+  count. Engine-run fixes are never circling, so a climb under power is not a
+  thermal and can't be the best climb.
+
 Glides
-  The stretches between one thermal and the next. The launch (takeoff to the
-  first thermal) and the final glide (last thermal to landing) are listed
-  separately and left out of the glide averages. Glide distance is the straight
-  line from the start of a glide to its end; L/D is that distance divided by the
-  net altitude lost.
+  The stretches between one thermal or engine run and the next, if at least
+  --join-gap long. The launch
+  (takeoff to the first thermal or engine run) and the final glide (last
+  thermal or engine run to landing) are listed separately and left out of the
+  glide averages. Glide distance is given two ways: the straight line from the
+  start of a glide to its end (progress made), and the length of the track
+  flown (every fix-to-fix leg, wiggles included; this is what SeeYou appears to
+  use). L/D is each distance divided by the net altitude lost.
 
 Best climb
   The thermal with the highest average climb (at least --best-min-time long), and
@@ -46,7 +58,7 @@ import statistics
 import sys
 from datetime import datetime, timedelta
 
-__version__ = "1.1"
+__version__ = "1.3"
 
 M_TO_FT = 3.28084
 MS_TO_KT = 1.0 / 0.514444
@@ -58,18 +70,23 @@ TAKEOFF_WINDOW_S = 10.0
 ROLLOVER_THRESHOLD_S = 12 * 3600
 COARSE_INTERVAL_S = 5.0
 
+ENGINE_CODES = ("ENL", "MOP")
+ENGINE_JOIN_S = 10.0
+ENGINE_MIN_S = 30.0
+
 
 # ---------------------------------------------------------------- parsing
 
 
 class Fix:
-    __slots__ = ("t", "lat", "lon", "alt")
+    __slots__ = ("t", "lat", "lon", "alt", "engine")
 
-    def __init__(self, t, lat, lon, alt):
+    def __init__(self, t, lat, lon, alt, engine=None):
         self.t = t  # seconds since 00:00 UTC on the flight date
         self.lat = lat
         self.lon = lon
         self.alt = alt  # metres
+        self.engine = engine  # highest ENL/MOP reading (0-999), or None
 
 
 def parse_lat_lon(lat_str, lat_dir, lon_str, lon_dir):
@@ -90,8 +107,10 @@ def header_value(line):
 
 def read_igc(path, use_gps=False):
     info = {"date": None, "pilot": "", "glider": "", "registration": "", "logger": "", "tz_hours": None}
-    raw = []  # (t, lat, lon, pressure_alt, gps_alt)
+    raw = []  # (t, lat, lon, pressure_alt, gps_alt, engine_level)
     info["invalid_fixes"] = 0
+    info["engine_codes"] = []
+    engine_fields = []  # (start, end) slices of ENL/MOP in the B-record
     events = {}
     last_t = None
     day_offset = 0
@@ -110,6 +129,12 @@ def read_igc(path, use_gps=False):
                 info["registration"] = header_value(line)
             elif line.startswith("HFFTY"):
                 info["logger"] = header_value(line)
+            elif line.startswith("I") and len(line) >= 3 and line[1:3].isdigit():
+                for k in range(int(line[1:3])):
+                    entry = line[3 + 7 * k : 10 + 7 * k]
+                    if len(entry) == 7 and entry[:4].isdigit() and entry[4:] in ENGINE_CODES:
+                        engine_fields.append((int(entry[:2]) - 1, int(entry[2:4])))
+                        info["engine_codes"].append(entry[4:])
             elif line.startswith("HFTZN"):
                 try:
                     info["tz_hours"] = float(header_value(line))
@@ -135,7 +160,9 @@ def read_igc(path, use_gps=False):
                     g_alt = int(line[30:35])
                 except ValueError:
                     continue
-                raw.append((t, lat, lon, p_alt, g_alt))
+                levels = [line[a:b] for a, b in engine_fields]
+                levels = [int(v) for v in levels if v.isdigit()]
+                raw.append((t, lat, lon, p_alt, g_alt, max(levels) if levels else None))
             elif line.startswith("LLXVTAKEOFF") and raw:
                 events.setdefault("takeoff_line", raw[-1][0])
             elif line.startswith("LLXV::TKOFFLAND:"):
@@ -160,10 +187,10 @@ def read_igc(path, use_gps=False):
         raise ValueError("--gps given, but GPS altitude is zero in every fix")
     if use_gps or not has_pressure:
         info["altitude_source"] = "GPS" + ("" if use_gps else " (file has no pressure altitude)")
-        fixes = [Fix(t, la, lo, g) for t, la, lo, p, g in raw]
+        fixes = [Fix(t, la, lo, g, e) for t, la, lo, p, g, e in raw]
     else:
         info["altitude_source"] = "pressure"
-        fixes = [Fix(t, la, lo, p) for t, la, lo, p, g in raw]
+        fixes = [Fix(t, la, lo, p, e) for t, la, lo, p, g, e in raw]
 
     # Logger timestamps (YYYYMMDDhhmmss) -> seconds since flight-date midnight
     def ts_to_t(ts):
@@ -245,10 +272,27 @@ def find_flight(fixes, events):
     return index_at(fixes, t_off), min(index_at(fixes, t_land), len(fixes) - 1), off_src, land_src
 
 
+# ---------------------------------------------------------------- engine
+
+
+def find_engine_runs(fixes, level):
+    """Engine runs as (start, end) fix indices: ENL/MOP >= level, joined across
+    gaps under ENGINE_JOIN_S, kept if at least ENGINE_MIN_S long."""
+    runs = []
+    for i, f in enumerate(fixes):
+        if f.engine is None or f.engine < level:
+            continue
+        if runs and f.t - fixes[runs[-1][1]].t <= ENGINE_JOIN_S:
+            runs[-1][1] = i
+        else:
+            runs.append([i, i])
+    return [(s, e) for s, e in runs if fixes[e].t - fixes[s].t >= ENGINE_MIN_S]
+
+
 # ---------------------------------------------------------------- circling
 
 
-def find_thermals(fixes, circle_time, join_gap):
+def find_thermals(fixes, circle_time, join_gap, engine_runs=()):
     """Return thermals as dicts, using cumulative (unwrapped) track heading."""
     n = len(fixes)
     heading = [0.0] * n  # cumulative heading change at each fix, degrees (+ = right)
@@ -286,6 +330,9 @@ def find_thermals(fixes, circle_time, join_gap):
     for i in range(n):
         running += mark[i]
         circling.append(running > 0)
+    for s, e in engine_runs:  # a climb under power is not a thermal
+        for i in range(s, e + 1):
+            circling[i] = False
 
     # Runs of circling fixes, then join runs separated by short gaps.
     runs = []
@@ -391,22 +438,43 @@ def summarise(path, args):
     intervals = [b.t - a.t for a, b in zip(fixes, fixes[1:]) if b.t > a.t]
     interval = statistics.median(intervals) if intervals else 0
 
-    thermals = find_thermals(fixes, args.circle_time, args.join_gap)
+    engine_runs = find_engine_runs(fixes, args.engine_level) if info["engine_codes"] else []
+    engines = [make_segment(fixes, s, e) for s, e in engine_runs]
+
+    thermals = find_thermals(fixes, args.circle_time, args.join_gap, engine_runs)
     for k, th in enumerate(thermals, 1):
         th["n"] = k
 
-    glides = [make_segment(fixes, a["end"], b["start"]) for a, b in zip(thermals, thermals[1:])]
+    # Glides run between consecutive thermals or engine runs. A gap shorter than
+    # --join-gap (e.g. engine stops, then circling starts) is not a glide.
+    breaks = sorted(thermals + engines, key=lambda seg: seg["start"])
+    glides = [
+        make_segment(fixes, a["end"], b["start"])
+        for a, b in zip(breaks, breaks[1:])
+        if fixes[b["start"]].t - fixes[a["end"]].t >= args.join_gap
+    ]
     for k, g in enumerate(glides, 1):
         g["n"] = k
-    launch = make_segment(fixes, 0, thermals[0]["start"]) if thermals else None
-    final = make_segment(fixes, thermals[-1]["end"], len(fixes) - 1) if thermals else None
+
+    # Track length: the sum of fix-to-fix legs (the path flown, wiggles included).
+    along = [0.0]
+    for a, b in zip(fixes, fixes[1:]):
+        along.append(along[-1] + distance_m(a, b))
+    for g in glides:
+        g["track"] = along[g["end"]] - along[g["start"]]
+    launch = make_segment(fixes, 0, breaks[0]["start"]) if breaks else None
+    final = make_segment(fixes, breaks[-1]["end"], len(fixes) - 1) if breaks else None
 
     flight_time = fixes[-1].t - fixes[0].t
     max_fix = max(fixes, key=lambda f: f.alt)
     p = print
 
     p(f"Flight summary: {path}")
-    p(f"  Date            {info['date']:%Y-%m-%d}")
+    if info["tz_hours"] is not None:
+        local_date = info["date"] + timedelta(seconds=fixes[0].t + tz * 3600)
+        p(f"  Date            {local_date:%Y-%m-%d} ({tz_label})")
+    else:
+        p(f"  Date            {info['date']:%Y-%m-%d} (UTC)")
     if info["pilot"]:
         p(f"  Pilot           {info['pilot']}")
     glider = " ".join(x for x in (info["glider"], info["registration"]) if x)
@@ -428,6 +496,20 @@ def summarise(path, args):
     if rel is not None and fixes[0].t <= rel <= fixes[-1].t:
         ri = index_at(fixes, rel)
         p(f"  Release         {clock(rel, tz)}, {ft(fixes[ri].alt - fixes[0].alt)} above takeoff  (logger event)")
+
+    p()
+    codes = "/".join(info["engine_codes"])
+    if not info["engine_codes"]:
+        p("Engine runs     can't be detected: the file has no ENL or MOP extension")
+    elif not engines:
+        p(f"Engine runs     none ({codes} never at {args.engine_level:g}+ for {ENGINE_MIN_S:g} s)")
+    else:
+        total = sum(e["duration"] for e in engines)
+        p(f"Engine runs     {len(engines)}, {hms(total)} in all, {ft(sum(e['gain'] for e in engines))} net  "
+          f"({codes} at {args.engine_level:g}+)")
+        for e in engines:
+            p(f"  {clock(e['t0'], tz)}-{clock(e['t1'], tz)}  {hms(e['duration'])}  "
+              f"{ft(e['alt0'])} -> {ft(e['alt1'])}  ({ft(e['gain'])})")
 
     if not thermals:
         p()
@@ -474,16 +556,18 @@ def summarise(path, args):
         p(f"  Best {args.best_window:g} s       {climb(bw[0])}  {clock(bw[1], tz)}-{clock(bw[2], tz)}")
 
     p()
-    p("Glides (between thermals)")
+    p("Glides (between thermals and engine runs)")
     if glides:
         dist = sum(g["distance"] for g in glides)
         dur = sum(g["duration"] for g in glides)
         net = sum(g["gain"] for g in glides)
-        p(f"  Glides          {len(glides)}, {dist / 1000:.1f} km in {hms(dur)}")
-        p(f"  Average speed   {dist / dur * MS_TO_KT:.1f} kt")
-        p(f"  Net change      {ft(net)}")
-        p(f"  Overall L/D     {ld(dist, net)}")
-        p(f"  Average glide   {dist / len(glides) / 1000:.1f} km")
+        track = sum(g["track"] for g in glides)
+        p(f"  Glides          {len(glides)} in {hms(dur)}, net {ft(net)}")
+        p(f"  {'':16}{'straight line':>15}{'along track':>14}")
+        p(f"  {'Distance':16}{dist / 1000:>12.1f} km{track / 1000:>11.1f} km")
+        p(f"  {'Average speed':16}{dist / dur * MS_TO_KT:>12.1f} kt{track / dur * MS_TO_KT:>11.1f} kt")
+        p(f"  {'Overall L/D':16}{ld(dist, net):>15}{ld(track, net):>14}")
+        p(f"  {'Average glide':16}{dist / len(glides) / 1000:>12.1f} km{track / len(glides) / 1000:>11.1f} km")
     else:
         p("  None (only one thermal).")
     for label, seg in (("Launch", launch), ("Final glide", final)):
@@ -496,6 +580,10 @@ def summarise(path, args):
     p(
         f"Thermal: {args.circle_time:g} s or less per full turn; joined across gaps under {args.join_gap:g} s. "
         "Gains and losses are net (end minus start)."
+    )
+    p(
+        "Straight line: start to end of each glide (progress). Along track: the path flown, "
+        "wiggles included (as SeeYou appears to use)."
     )
 
     if args.thermals:
@@ -512,13 +600,17 @@ def summarise(path, args):
     if args.glides:
         p()
         p(f"Glides ({tz_label})")
-        p(f"  {'#':>3} {'start':>8} {'end':>8} {'time':>8} {'km':>6} {'speed':>8} {'net':>10} {'L/D':>5}")
+        p(f"  {'':41}{'--- straight line ---':>22}  {'---- along track ----':>21}")
+        p(f"  {'#':>3} {'start':>8} {'end':>8} {'time':>8} {'net':>10} {'km':>6} {'speed':>8} {'L/D':>5}  "
+          f"{'km':>6} {'speed':>8} {'L/D':>5}")
         for g in glides:
-            speed = g["distance"] / g["duration"] * MS_TO_KT if g["duration"] > 0 else 0
-            glide_ld = f"{g['distance'] / -g['gain']:.0f}" if g["gain"] < 0 else "-"
+            d = g["duration"] or 1
+            l1 = f"{g['distance'] / -g['gain']:.0f}" if g["gain"] < 0 else "-"
+            l2 = f"{g['track'] / -g['gain']:.0f}" if g["gain"] < 0 else "-"
             p(
                 f"  {g['n']:>3} {clock(g['t0'], tz):>8} {clock(g['t1'], tz):>8} {hms(g['duration']):>8} "
-                f"{g['distance'] / 1000:>6.1f} {speed:>5.0f} kt {ft(g['gain']):>10} {glide_ld:>5}"
+                f"{ft(g['gain']):>10} {g['distance'] / 1000:>6.1f} {g['distance'] / d * MS_TO_KT:>5.0f} kt {l1:>5}  "
+                f"{g['track'] / 1000:>6.1f} {g['track'] / d * MS_TO_KT:>5.0f} kt {l2:>5}"
             )
 
 
@@ -554,6 +646,10 @@ def main():
     parser.add_argument(
         "--best-min-time", type=positive_float, default=60.0, metavar="SECONDS",
         help="shortest thermal that can be the best thermal (default: 60)",
+    )
+    parser.add_argument(
+        "--engine-level", type=positive_float, default=500.0, metavar="LEVEL",
+        help="ENL/MOP reading (0-999) at or above which the engine counts as running (default: 500)",
     )
     parser.add_argument("-v", "--version", action="version", version=f"%(prog)s {__version__}")
     args = parser.parse_args()
