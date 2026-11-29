@@ -20,6 +20,31 @@ Field scaling comes from the field width in the J-record: 3 digits are whole deg
 extra digit is a decimal place (LXNav's 5-digit speed is hundredths of a km/h). If the file has no
 usable wind data, the script says so at the end of its run.
 
+# igc_stats.py
+Prints a flight summary (takeoff and landing, circling, thermals, best climb, glides) from an IGC file,
+using simple definitions that are written down, so flights can be compared with each other and with other
+pilots' files:
+
+    python3 igc_stats.py flight.igc              # summary
+    python3 igc_stats.py -t -g flight.igc        # plus a list of every thermal and glide
+    python3 igc_stats.py a.igc b.igc c.igc       # several flights, one after another
+
+* **Takeoff and landing**: from the logger's events (LXNav `LLXV::TKOFFLAND`, or `LLXVTAKEOFF`), otherwise
+  from groundspeed (above 20 kt over 10 s).
+* **Altitude**: pressure altitude (`--gps` for GPS). Gains and losses are always *net*, the end altitude minus
+  the start altitude of each thermal or glide. They never add up second-by-second changes, so a 1 s
+  logging interval doesn't inflate the losses.
+* **Circling**: the track turns at least 360° in one direction within 60 s (`--circle-time`), trimmed so it
+  holds no straight flight. Circling less than 30 s apart counts as one thermal (`--join-gap`). A thermal is
+  *mixed* if it has at least one full turn each way, and *losing* if it ends lower than it started.
+* **Glides**: from the end of one thermal to the start of the next. Distance is the straight line from start to
+  end; L/D is that distance over the net height lost. The launch and the final glide are listed separately and
+  left out of the glide averages.
+* **Best climb**: the best whole thermal (at least 60 s long) and the best 60 s of climb while circling.
+
+Results agree closely for fixes 1–4 s apart. At 10 s the track can't show turns reliably, and the script warns
+about any file logged at more than 5 s.
+
 # wind_average.py
 In the case of LXNav LX90xx glide computers, as of March 2025, the K-Records contain HAWK instantaneous winds
 if HAWK is activated. This was according to Uros at LXNav. The "wind_average.py" script in the "LXNav Specific"
