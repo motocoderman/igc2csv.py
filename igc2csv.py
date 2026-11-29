@@ -7,7 +7,12 @@ import os
 from collections import deque
 from datetime import datetime, timedelta
 
-__version__ = "1.1"
+__version__ = "1.2"
+
+# A timestamp earlier than the previous record by more than this is treated as a
+# UTC midnight crossing. Smaller backward steps (e.g. a K-record stamped a second
+# before the preceding B-record, or a repeated fix) do not advance the date.
+ROLLOVER_THRESHOLD = timedelta(hours=12)
 
 DEFAULT_WIND_WINDOW = 20.0  # seconds
 
@@ -281,10 +286,10 @@ def igc2csv(igc_file, csv_file_b=None, csv_file_k=None, wind_window=DEFAULT_WIND
                 hh, mm, ss = int(time[:2]), int(time[2:4]), int(time[4:6])
                 dt = datetime.combine(current_date, datetime.min.time()).replace(hour=hh, minute=mm, second=ss)
 
-                # Midnight rollover: only if time goes backwards
-                if last_time and dt < last_time:
+                # Midnight rollover: only on a large backwards jump (see ROLLOVER_THRESHOLD)
+                if last_time and (last_time - dt) > ROLLOVER_THRESHOLD:
                     current_date += timedelta(days=1)
-                    dt = datetime.combine(current_date, datetime.min.time()).replace(hour=hh, minute=mm, second=ss)
+                    dt += timedelta(days=1)
 
                 last_time = dt
                 iso_time = dt.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -313,9 +318,9 @@ def igc2csv(igc_file, csv_file_b=None, csv_file_k=None, wind_window=DEFAULT_WIND
                 hh, mm, ss = int(time[:2]), int(time[2:4]), int(time[4:6])
                 dt = datetime.combine(current_date, datetime.min.time()).replace(hour=hh, minute=mm, second=ss)
 
-                if last_time and dt < last_time:
+                if last_time and (last_time - dt) > ROLLOVER_THRESHOLD:
                     current_date += timedelta(days=1)
-                    dt = datetime.combine(current_date, datetime.min.time()).replace(hour=hh, minute=mm, second=ss)
+                    dt += timedelta(days=1)
 
                 last_time = dt
                 iso_time = dt.strftime("%Y-%m-%dT%H:%M:%SZ")
