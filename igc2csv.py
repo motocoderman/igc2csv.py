@@ -268,8 +268,9 @@ def igc2csv(igc_file, csv_file_b=None, csv_file_k=None, wind_window=DEFAULT_WIND
                 lat_dir = line[14]
                 lon_str = line[15:23]
                 lon_dir = line[23]
-                gps_alt_raw = line[25:30]
-                pres_alt_raw = line[30:35]
+                # IGC B-record: ...V PPPPP GGGGG (pressure altitude first, then GNSS altitude)
+                pres_alt_raw = line[25:30]
+                gps_alt_raw = line[30:35]
 
                 gps_alt = clean_extension_value(gps_alt_raw)
                 pres_alt = clean_extension_value(pres_alt_raw)
