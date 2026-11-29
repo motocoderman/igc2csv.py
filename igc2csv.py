@@ -7,7 +7,7 @@ import os
 from collections import deque
 from datetime import datetime, timedelta
 
-__version__ = "1.3"
+__version__ = "1.4"
 
 # A timestamp earlier than the previous record by more than this is treated as a
 # UTC midnight crossing. Smaller backward steps (e.g. a K-record stamped a second
@@ -25,6 +25,11 @@ KMH_PER_KT = 1.852
 
 AVG_DIR_COL = "avg_wind_dir"
 AVG_SPEED_COL = "avg_wind_kt"
+
+# B-record extensions needed for indicated airspeed (pressure altitude is a
+# mandatory B-record field).
+IAS_CODES = ("TAS", "OAT")
+IAS_COL = "IAS_kt"
 
 
 def parse_lat_lon(lat_str, lat_dir, lon_str, lon_dir):
@@ -147,14 +152,30 @@ def find_wind_fields(extensions_k):
     return None
 
 
-def read_scaled(line, start, end):
-    """Read a numeric field and apply width scaling; None if blank/invalid."""
+def read_scaled(line, start, end, signed=False):
+    """Read a numeric field and apply width scaling; None if blank/invalid.
+    With signed=True a leading minus sign is allowed (e.g. OAT)."""
     if end >= len(line):
         return None
     raw = line[start : end + 1].strip()
-    if not raw.isdigit():
+    digits = raw[1:] if signed and raw.startswith("-") else raw
+    if not digits.isdigit():
         return None
     return int(raw) / field_divisor(start, end)
+
+
+def indicated_airspeed_kt(tas_kmh, pressure_alt_m, oat_c):
+    """
+    IAS in knots from true airspeed, pressure altitude and outside air temperature.
+
+    Air density comes from static pressure (from pressure altitude, by the ISA
+    definition) and OAT; IAS = TAS x sqrt(density / sea-level density). Strictly
+    this is equivalent airspeed, the same as calibrated airspeed at glider speeds;
+    it can't include the ASI's own position or instrument error.
+    """
+    pressure = 101325.0 * (1 - 2.25577e-5 * pressure_alt_m) ** 5.25588  # Pa
+    density = pressure / (287.053 * (oat_c + 273.15))
+    return tas_kmh * math.sqrt(density / 1.225) / KMH_PER_KT
 
 
 class RollingWindAverage:
@@ -239,6 +260,10 @@ def igc2csv(igc_file, csv_file_b=None, csv_file_k=None, wind_window=DEFAULT_WIND
         fieldnames_b = ["date", "Latitude", "Longitude", "GPS Altitude", "Pressure Altitude"] + list(
             extensions_b.keys()
         )
+        ias_ok = all(code in extensions_b for code in IAS_CODES)
+        ias_count = 0
+        if ias_ok:
+            fieldnames_b.append(IAS_COL)
         writer_b = csv.DictWriter(outfile_b, fieldnames=fieldnames_b, quoting=csv.QUOTE_MINIMAL)
         writer_b.writeheader()
 
@@ -308,6 +333,16 @@ def igc2csv(igc_file, csv_file_b=None, csv_file_k=None, wind_window=DEFAULT_WIND
                     raw_val = line[start : end + 1] if end < len(line) else ""
                     row[code] = clean_extension_value(raw_val)
 
+                if ias_ok:
+                    tas = read_scaled(line, *extensions_b["TAS"])
+                    oat = read_scaled(line, *extensions_b["OAT"], signed=True)
+                    # A zero pressure altitude usually means no baro sensor, so leave it blank.
+                    if tas is not None and oat is not None and isinstance(pres_alt, int) and pres_alt != 0:
+                        row[IAS_COL] = round(indicated_airspeed_kt(tas, pres_alt, oat), 1)
+                        ias_count += 1
+                    else:
+                        row[IAS_COL] = ""
+
                 writer_b.writerow(row)
                 b_count += 1
 
@@ -358,6 +393,18 @@ def igc2csv(igc_file, csv_file_b=None, csv_file_k=None, wind_window=DEFAULT_WIND
     else:
         print(f"Conversion complete! {b_count} B-records → {csv_file_b}, no K-records found.")
 
+    # IAS summary
+    if ias_count > 0:
+        print(
+            f"IAS: {ias_count} B-records → column {IAS_COL} (kt), from TAS, pressure altitude and OAT "
+            "(equivalent airspeed; no ASI position or instrument error)."
+        )
+    elif ias_ok:
+        print(f"No IAS: B-records define TAS and OAT but have no usable readings, so {IAS_COL} is empty.")
+    else:
+        missing = " and ".join(code for code in IAS_CODES if code not in extensions_b)
+        print(f"No IAS column: needs TAS and OAT B-record extensions, and this file has no {missing}.")
+
     # Wind summary
     if wind_count > 0:
         print(
@@ -395,7 +442,10 @@ def main():
             "B-records (fixes) are always exported; K-records (supplementary sensor data) "
             "are exported if J/K records exist. Timestamps are converted to ISO 8601 UTC, "
             "with midnight rollover handled automatically. HFDTEDATE (preferred) or HFDTE "
-            "is used to determine the flight date."
+            "is used to determine the flight date.\n\n"
+            "If the B-records carry TAS and OAT, an IAS_kt column is added (from TAS, "
+            "pressure altitude and OAT). If the K-records carry wind, vector-averaged "
+            "wind columns are added."
         ),
         epilog=(
             "Examples:\n"
