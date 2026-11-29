@@ -31,6 +31,10 @@ pilots' files:
 
 * **Takeoff and landing**: from the logger's events (LXNav `LLXV::TKOFFLAND`, or `LLXVTAKEOFF`), otherwise
   from groundspeed (above 20 kt over 10 s).
+* **Cross-country phase**: circling, thermals, best climb and glides cover only the time from first leaving
+  5 km of the takeoff point to last re-entering it (`--home-radius`; `0` turns it off). Climbing out after launch,
+  loitering and the circuit say little about performance. Takeoff, landing, flight time, max altitude and engine
+  runs still cover the whole flight. The summary shows how long was spent near home at each end.
 * **Altitude**: pressure altitude (`--gps` for GPS). Gains and losses are always *net*, the end altitude minus
   the start altitude of each thermal or glide. They never add up second-by-second changes, so a 1 s
   logging interval doesn't inflate the losses.
@@ -45,14 +49,16 @@ pilots' files:
 * **Glides**: from the end of one thermal or engine run to the start of the next, if at least 30 s long.
   Distance, speed and L/D are given two ways: along the straight line from start to end (progress made), and
   along the track flown (every fix-to-fix leg, wiggles included, which is what SeeYou appears to use). L/D is
-  distance over the net height lost. The launch and the final glide are listed separately and
-  left out of the glide averages.
+  distance over the net height lost. The final glide is reported separately and left out of the glide averages.
+* **Final glide**: from the last thermal to re-entering the home circle (or to landing with `--home-radius 0`),
+  reported on its own: start point and height, arrival height, distance, speed and L/D. If the file logs `TAS`,
+  the summary also shows airspeed (median, 90th percentile and maximum). That shows whether the final glide was
+  flown fast, and therefore started too close in.
 * **Best climb**: the best whole thermal (at least 60 s long) and the best 60 s of climb while circling.
 
-Only the mandatory parts of the file are needed: the date header and the fixed fields of each B-record (engine
-detection also needs ENL or MOP). Fixes
-flagged `V` (no valid GPS position) are skipped. A file with no date, fewer than 10 valid fixes or no altitude
-gets a one-line error.
+Only the mandatory parts of the file are needed: the date header and the fixed fields of each B-record.
+Engine detection also needs `ENL` or `MOP`, and final-glide airspeed needs `TAS`. Fixes flagged `V` (no valid
+GPS position) are skipped. A file with no date, fewer than 10 valid fixes or no altitude gets a one-line error.
 
 Results agree closely for fixes 1–4 s apart. At 10 s the track can't show turns reliably, and the script warns
 about any file logged at more than 5 s.

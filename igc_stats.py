@@ -12,6 +12,15 @@ Flight
   is the first fix where groundspeed over the next 10 s exceeds 20 kt, and
   landing is the end of the last such 10 s stretch.
 
+Cross-country phase
+  Flying near home (climbing out after launch, waiting to land, the circuit)
+  says little about performance, so the circling, thermal, best-climb and glide
+  stats cover only the time from first leaving --home-radius (default 5 km) of
+  the takeoff point to last re-entering it; thermals and glides are cut at that
+  line. Takeoff, landing, flight time, max altitude and engine runs cover the
+  whole flight. A flight that never leaves the circle uses the whole flight;
+  --home-radius 0 turns this off.
+
 Altitude
   Only the date header and the fixed B-record fields are used; fixes flagged V
   (no valid GPS position) are skipped.
@@ -39,13 +48,19 @@ Engine runs
 
 Glides
   The stretches between one thermal or engine run and the next, if at least
-  --join-gap long. The launch
-  (takeoff to the first thermal or engine run) and the final glide (last
-  thermal or engine run to landing) are listed separately and left out of the
-  glide averages. Glide distance is given two ways: the straight line from the
-  start of a glide to its end (progress made), and the length of the track
-  flown (every fix-to-fix leg, wiggles included; this is what SeeYou appears to
+  --join-gap long (plus the stretch from leaving the home circle to the first
+  thermal). Glide distance is given two ways: the straight line from the start
+  of a glide to its end (progress made), and the length of the track flown
+  (every fix-to-fix leg, wiggles included; this is what SeeYou appears to
   use). L/D is each distance divided by the net altitude lost.
+
+Final glide
+  From the last thermal or engine run to re-entering the home circle (or to
+  landing, with --home-radius 0), reported on its own and left out of the glide
+  averages. If the file has a TAS extension, the airspeed flown is shown too:
+  a fast final glide costs height to drag that starting it farther out, at a
+  lower speed, would save. With --home-radius 0 the launch (takeoff to the
+  first thermal) is also reported on its own.
 
 Best climb
   The thermal with the highest average climb (at least --best-min-time long), and
@@ -58,7 +73,7 @@ import statistics
 import sys
 from datetime import datetime, timedelta
 
-__version__ = "1.3"
+__version__ = "1.4"
 
 M_TO_FT = 3.28084
 MS_TO_KT = 1.0 / 0.514444
@@ -79,14 +94,15 @@ ENGINE_MIN_S = 30.0
 
 
 class Fix:
-    __slots__ = ("t", "lat", "lon", "alt", "engine")
+    __slots__ = ("t", "lat", "lon", "alt", "engine", "tas")
 
-    def __init__(self, t, lat, lon, alt, engine=None):
+    def __init__(self, t, lat, lon, alt, engine=None, tas=None):
         self.t = t  # seconds since 00:00 UTC on the flight date
         self.lat = lat
         self.lon = lon
         self.alt = alt  # metres
         self.engine = engine  # highest ENL/MOP reading (0-999), or None
+        self.tas = tas  # true airspeed in km/h, or None
 
 
 def parse_lat_lon(lat_str, lat_dir, lon_str, lon_dir):
@@ -111,6 +127,7 @@ def read_igc(path, use_gps=False):
     info["invalid_fixes"] = 0
     info["engine_codes"] = []
     engine_fields = []  # (start, end) slices of ENL/MOP in the B-record
+    tas_field = None  # (start, end, divisor) of TAS in the B-record
     events = {}
     last_t = None
     day_offset = 0
@@ -132,9 +149,15 @@ def read_igc(path, use_gps=False):
             elif line.startswith("I") and len(line) >= 3 and line[1:3].isdigit():
                 for k in range(int(line[1:3])):
                     entry = line[3 + 7 * k : 10 + 7 * k]
-                    if len(entry) == 7 and entry[:4].isdigit() and entry[4:] in ENGINE_CODES:
-                        engine_fields.append((int(entry[:2]) - 1, int(entry[2:4])))
+                    if len(entry) != 7 or not entry[:4].isdigit():
+                        continue
+                    start, end = int(entry[:2]) - 1, int(entry[2:4])
+                    if entry[4:] in ENGINE_CODES:
+                        engine_fields.append((start, end))
                         info["engine_codes"].append(entry[4:])
+                    elif entry[4:] == "TAS":
+                        # IGC base width is 3 digits (km/h); each extra digit is a decimal place.
+                        tas_field = (start, end, 10 ** max(0, end - start - 3))
             elif line.startswith("HFTZN"):
                 try:
                     info["tz_hours"] = float(header_value(line))
@@ -162,7 +185,10 @@ def read_igc(path, use_gps=False):
                     continue
                 levels = [line[a:b] for a, b in engine_fields]
                 levels = [int(v) for v in levels if v.isdigit()]
-                raw.append((t, lat, lon, p_alt, g_alt, max(levels) if levels else None))
+                tas = None
+                if tas_field and line[tas_field[0] : tas_field[1]].isdigit():
+                    tas = int(line[tas_field[0] : tas_field[1]]) / tas_field[2]
+                raw.append((t, lat, lon, p_alt, g_alt, max(levels) if levels else None, tas))
             elif line.startswith("LLXVTAKEOFF") and raw:
                 events.setdefault("takeoff_line", raw[-1][0])
             elif line.startswith("LLXV::TKOFFLAND:"):
@@ -187,10 +213,10 @@ def read_igc(path, use_gps=False):
         raise ValueError("--gps given, but GPS altitude is zero in every fix")
     if use_gps or not has_pressure:
         info["altitude_source"] = "GPS" + ("" if use_gps else " (file has no pressure altitude)")
-        fixes = [Fix(t, la, lo, g, e) for t, la, lo, p, g, e in raw]
+        fixes = [Fix(t, la, lo, g, e, v) for t, la, lo, p, g, e, v in raw]
     else:
         info["altitude_source"] = "pressure"
-        fixes = [Fix(t, la, lo, p, e) for t, la, lo, p, g, e in raw]
+        fixes = [Fix(t, la, lo, p, e, v) for t, la, lo, p, g, e, v in raw]
 
     # Logger timestamps (YYYYMMDDhhmmss) -> seconds since flight-date midnight
     def ts_to_t(ts):
@@ -292,8 +318,9 @@ def find_engine_runs(fixes, level):
 # ---------------------------------------------------------------- circling
 
 
-def find_thermals(fixes, circle_time, join_gap, engine_runs=()):
-    """Return thermals as dicts, using cumulative (unwrapped) track heading."""
+def find_thermals(fixes, circle_time, join_gap, engine_runs=(), window=None):
+    """Return thermals as dicts, using cumulative (unwrapped) track heading.
+    Only fixes inside window (first, last index) can be circling."""
     n = len(fixes)
     heading = [0.0] * n  # cumulative heading change at each fix, degrees (+ = right)
     signed = [0.0] * n  # heading change between fix i-1 and i
@@ -333,6 +360,10 @@ def find_thermals(fixes, circle_time, join_gap, engine_runs=()):
     for s, e in engine_runs:  # a climb under power is not a thermal
         for i in range(s, e + 1):
             circling[i] = False
+    if window:
+        for i in range(n):
+            if i < window[0] or i > window[1]:
+                circling[i] = False
 
     # Runs of circling fixes, then join runs separated by short gaps.
     runs = []
@@ -441,16 +472,36 @@ def summarise(path, args):
     engine_runs = find_engine_runs(fixes, args.engine_level) if info["engine_codes"] else []
     engines = [make_segment(fixes, s, e) for s, e in engine_runs]
 
-    thermals = find_thermals(fixes, args.circle_time, args.join_gap, engine_runs)
+    # Cross-country phase: from first leaving --home-radius of the takeoff point to
+    # last re-entering it. Soaring stats cover only this phase.
+    last = len(fixes) - 1
+    radius_m = args.home_radius * 1000.0
+    home_note = None
+    p0, p1 = 0, last
+    if radius_m > 0:
+        away = [i for i, f in enumerate(fixes) if distance_m(fixes[0], f) > radius_m]
+        if away:
+            p0, p1 = away[0], away[-1]
+        else:
+            home_note = f"never more than {args.home_radius:g} km from takeoff, so the whole flight is used"
+    phased = radius_m > 0 and home_note is None
+    phase_time = fixes[p1].t - fixes[p0].t
+
+    thermals = find_thermals(fixes, args.circle_time, args.join_gap, engine_runs, window=(p0, p1))
     for k, th in enumerate(thermals, 1):
         th["n"] = k
 
+    # Engine runs, cut to the phase, also end glides.
+    phase_engines = [make_segment(fixes, max(s, p0), min(e, p1)) for s, e in engine_runs if e > p0 and s < p1]
+
     # Glides run between consecutive thermals or engine runs. A gap shorter than
-    # --join-gap (e.g. engine stops, then circling starts) is not a glide.
-    breaks = sorted(thermals + engines, key=lambda seg: seg["start"])
+    # --join-gap (e.g. engine stops, then circling starts) is not a glide. With a
+    # home radius, the stretch from leaving it to the first thermal is a glide too.
+    breaks = sorted(thermals + phase_engines, key=lambda seg: seg["start"])
+    starts = ([{"end": p0}] if phased else []) + breaks
     glides = [
         make_segment(fixes, a["end"], b["start"])
-        for a, b in zip(breaks, breaks[1:])
+        for a, b in zip(starts, starts[1:])
         if fixes[b["start"]].t - fixes[a["end"]].t >= args.join_gap
     ]
     for k, g in enumerate(glides, 1):
@@ -462,8 +513,12 @@ def summarise(path, args):
         along.append(along[-1] + distance_m(a, b))
     for g in glides:
         g["track"] = along[g["end"]] - along[g["start"]]
-    launch = make_segment(fixes, 0, breaks[0]["start"]) if breaks else None
-    final = make_segment(fixes, breaks[-1]["end"], len(fixes) - 1) if breaks else None
+
+    launch = None if phased or not breaks else make_segment(fixes, 0, breaks[0]["start"])
+    final = None
+    if breaks and p1 - breaks[-1]["end"] > 0:
+        final = make_segment(fixes, breaks[-1]["end"], p1)
+        final["track"] = along[final["end"]] - along[final["start"]]
 
     flight_time = fixes[-1].t - fixes[0].t
     max_fix = max(fixes, key=lambda f: f.alt)
@@ -498,6 +553,18 @@ def summarise(path, args):
         p(f"  Release         {clock(rel, tz)}, {ft(fixes[ri].alt - fixes[0].alt)} above takeoff  (logger event)")
 
     p()
+    if phased:
+        r = f"{args.home_radius:g} km"
+        p(f"Cross-country   {clock(fixes[p0].t, tz)}-{clock(fixes[p1].t, tz)}, {hms(phase_time)}  "
+          f"(beyond {r} of takeoff; the stats below cover only this)")
+        p(f"  Before          {hms(fixes[p0].t - fixes[0].t)} within {r}, left at {ft(fixes[p0].alt)}")
+        p(f"  After           {hms(fixes[-1].t - fixes[p1].t)} within {r}, arrived at {ft(fixes[p1].alt)}")
+    elif home_note:
+        p(f"Cross-country   none: {home_note}")
+    else:
+        p("Cross-country   not used (--home-radius 0): the stats below cover the whole flight")
+
+    p()
     codes = "/".join(info["engine_codes"])
     if not info["engine_codes"]:
         p("Engine runs     can't be detected: the file has no ENL or MOP extension")
@@ -523,7 +590,7 @@ def summarise(path, args):
 
     p()
     p("Circling")
-    p(f"  Time circling   {hms(circ_time)}  ({100 * circ_time / flight_time:.1f}% of flight)")
+    p(f"  Time circling   {hms(circ_time)}  ({100 * circ_time / phase_time:.1f}% of {'cross-country' if phased else 'flight'})")
     p(f"  Thermals        {len(thermals)}  ({len(climbing)} climbing, {len(losing)} losing)")
     p(f"  Net change      {ft(circ_net):>10}   average {climb(circ_net / circ_time)}")
     if climbing:
@@ -569,12 +636,33 @@ def summarise(path, args):
         p(f"  {'Overall L/D':16}{ld(dist, net):>15}{ld(track, net):>14}")
         p(f"  {'Average glide':16}{dist / len(glides) / 1000:>12.1f} km{track / len(glides) / 1000:>11.1f} km")
     else:
-        p("  None (only one thermal).")
-    for label, seg in (("Launch", launch), ("Final glide", final)):
-        p(
-            f"  {label:15} {hms(seg['duration'])}, {seg['distance'] / 1000:.1f} km, {ft(seg['gain'])}"
-            + (f", L/D {ld(seg['distance'], seg['gain'])}" if label == "Final glide" else "")
-        )
+        p("  None.")
+    if launch:
+        p(f"  Launch          {hms(launch['duration'])}, {launch['distance'] / 1000:.1f} km, {ft(launch['gain'])}"
+          "  (takeoff to first thermal; not in the averages)")
+
+    p()
+    end_label = f"{args.home_radius:g} km from takeoff" if phased else "landing"
+    if final:
+        p(f"Final glide     last thermal to {end_label}; not in the glide averages")
+        p(f"  From            {clock(final['t0'], tz)} at {ft(final['alt0'])}, "
+          f"{distance_m(fixes[0], fixes[final['start']]) / 1000:.1f} km from takeoff")
+        p(f"  To              {clock(final['t1'], tz)} at {ft(final['alt1'])}")
+        p(f"  Time            {hms(final['duration'])}, net {ft(final['gain'])}")
+        d = final["duration"] or 1
+        p(f"  {'':16}{'straight line':>15}{'along track':>14}")
+        p(f"  {'Distance':16}{final['distance'] / 1000:>12.1f} km{final['track'] / 1000:>11.1f} km")
+        p(f"  {'Ground speed':16}{final['distance'] / d * MS_TO_KT:>12.1f} kt{final['track'] / d * MS_TO_KT:>11.1f} kt")
+        p(f"  {'L/D':16}{ld(final['distance'], final['gain']):>15}{ld(final['track'], final['gain']):>14}")
+        tas = [f.tas for f in fixes[final["start"] : final["end"] + 1] if f.tas is not None]
+        if tas:
+            tas_kt = sorted(v / 1.852 for v in tas)
+            p(f"  Airspeed (TAS)  median {statistics.median(tas_kt):.0f} kt, "
+              f"90% of the time below {tas_kt[int(0.9 * (len(tas_kt) - 1))]:.0f} kt, max {tas_kt[-1]:.0f} kt")
+        else:
+            p("  Airspeed (TAS)  not available: the file has no TAS extension")
+    else:
+        p(f"Final glide     none (no thermal before {end_label})")
 
     p()
     p(
@@ -614,6 +702,13 @@ def summarise(path, args):
             )
 
 
+def non_negative_float(text):
+    value = float(text)
+    if value < 0 or math.isinf(value):
+        raise argparse.ArgumentTypeError("must be 0 or more")
+    return value
+
+
 def positive_float(text):
     value = float(text)
     if value <= 0:
@@ -646,6 +741,10 @@ def main():
     parser.add_argument(
         "--best-min-time", type=positive_float, default=60.0, metavar="SECONDS",
         help="shortest thermal that can be the best thermal (default: 60)",
+    )
+    parser.add_argument(
+        "--home-radius", type=non_negative_float, default=5.0, metavar="KM",
+        help="leave out flying within this distance of takeoff at the start and end (default: 5; 0 = off)",
     )
     parser.add_argument(
         "--engine-level", type=positive_float, default=500.0, metavar="LEVEL",
