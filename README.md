@@ -4,6 +4,14 @@ for B-Records and J-Record defined added fields for K-Records. CSV versions of B
 output to different files. Timestamps convert to ISO Date-times (UTC)), and assume the availability 
 of an HFDTEDATE: record in the IGC file.
 
+## Indicated airspeed
+If the I-record defines `TAS` (true airspeed) and `OAT` (outside air temperature), an `IAS_kt` column is added to
+the B-Records CSV. It is worked out from air density: static pressure from the pressure altitude, temperature
+from OAT, and IAS = TAS × √(density ÷ 1.225 kg/m³). Strictly this is equivalent airspeed, which at glider speeds is
+the same as calibrated airspeed. It can't include your ASI's own position or instrument error. Rows with a zero
+pressure altitude (usually no baro sensor) are left blank. Fields are scaled by width, as for wind: LXNav's
+5-digit TAS is hundredths of a km/h, and its 4-digit OAT is tenths of a °C.
+
 ## Averaged wind
 If the J-record defines wind direction (`WDI`) and wind speed (`WVE`, or `WSP` as current LXNav firmware
 writes it), two columns are added to the K-Records CSV:
