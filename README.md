@@ -89,7 +89,35 @@ file with no date, fewer than 10 valid fixes or no altitude gets a one-line erro
 Results agree closely for fixes 1–4 s apart. At 10 s the track can't show turns reliably, and the script warns
 about any file logged at more than 5 s.
 
+# overlay_csv.py
+Writes a CSV for video-overlay tools such as Telemetry Overlay, with the wind relative to the glider as well as
+relative to north. It needs wind in the K-records (`WDI` and `WVE` or `WSP`; on LXNav LX90xx, the HAWK wind) and
+must sit in the same folder as igc2csv.py:
+
+    python3 overlay_csv.py flight.igc            # writes flight_overlay.csv
+
+There is one row per wind K-record. Each row takes the glider's track and speed from the B-records at the same time,
+interpolated between fixes up to 5 s apart, and gets the heading from the wind triangle: air velocity = ground
+velocity − wind. Track and groundspeed come from the `TRT` and `GSP` extensions if the file has them, otherwise from
+consecutive fixes, which agrees with `TRT` to about 1–2° at 1 s logging. Heading is the direction the air flows past
+the glider: where the nose points in coordinated flight, but off by the slip angle when slipping. It's left blank
+below 60 km/h airspeed.
+
+| Column | Meaning |
+|---|---|
+| `wind_dir`, `wind_kt` | wind as logged (direction it blows *from*, true) |
+| `avg_wind_dir`, `avg_wind_kt` | vector average over a trailing window (20 s, `-w`), as in igc2csv.py |
+| `track`, `groundspeed_kt` | from the B-records |
+| `heading` | from the wind triangle |
+| `wind_rel_dir`, `avg_wind_rel_dir` | where the wind comes from, clockwise from the nose: 0 headwind, 90 from the right, 180 tailwind, 270 from the left. Add 180 for an arrow pointing the way the wind blows |
+| `avg_headwind_kt`, `avg_crosswind_kt` | averaged wind split along and across the heading; headwind negative = tailwind, crosswind positive = from the right |
+| `TAS_kt`, `TAS_calc_kt` | logged TAS, and the airspeed the wind triangle implies (a check: they should agree closely) |
+| `IAS_kt` | if the file logs `TAS` and `OAT`, as in igc2csv.py |
+
 # wind_average.py
+Superseded by the averaged-wind columns in igc2csv.py and overlay_csv.py, which average over time rather than a
+count of lines and read the field scaling from the J-record. Kept for reference.
+
 In the case of LXNav LX90xx glide computers, as of March 2025, the K-Records contain HAWK instantaneous winds
 if HAWK is activated. This was according to Uros at LXNav. The "wind_average.py" script in the "LXNav Specific"
 directory takes these winds and calculates the vector average over a rolling window that defaults to 30
