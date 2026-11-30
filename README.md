@@ -43,9 +43,20 @@ pilots' files:
   5 km of the takeoff point to last re-entering it (`--home-radius`; `0` turns it off). Climbing out after launch,
   loitering and the circuit say little about performance. Takeoff, landing, flight time, max altitude and engine
   runs still cover the whole flight. The summary shows how long was spent near home at each end.
-* **Altitude**: pressure altitude (`--gps` for GPS). Gains and losses are always *net*, the end altitude minus
-  the start altitude of each thermal or glide. They never add up second-by-second changes, so a 1 s
-  logging interval doesn't inflate the losses.
+* **Altitude**: GPS altitude (`--pressure` for pressure altitude). Pressure altitude is referenced to 1013.25 hPa,
+  so on a high- or low-QNH day it can be hundreds of feet from what the altimeter read, and QNH changes over a long
+  flight; GPS altitude needs no setting. The summary shows the GPS datum from the file header. LXNav files say
+  WGS84 ellipsoid, which differs from height above sea level by the local geoid height (at NZLE, GPS on the ground
+  reads about 12 m, 40 ft, above the field elevation). Gains and losses are always
+  *net*, the end altitude minus the start altitude of each thermal or glide. They never add up second-by-second
+  changes, so a 1 s logging interval doesn't inflate the losses.
+* **Release**: the logger's release event (LXNav `LLXV::SOARINGBEGIN`). Without one, the top of the launch climb: the
+  first altitude peak followed by a 30 m drop. An engine run starting within 2 minutes of takeoff is a self-launch.
+* **Gain of height**: as for FAI badges (Silver 1,000 m, Gold 3,000 m, Diamond 5,000 m), the largest climb from a low
+  point to a *later* high point, after release and never across an engine run. It's not simply highest minus lowest,
+  because the lowest point may come after the highest. Shown in metres and feet, from pressure altitude as badge
+  claims use (GPS only if the file has no pressure altitude). A claim also needs the recorder's calibration
+  correction, which isn't in the file.
 * **Circling**: the track turns at least 360° in one direction within 60 s (`--circle-time`), trimmed so it
   holds no straight flight. Circling less than 30 s apart counts as one thermal (`--join-gap`). A thermal is
   *mixed* if it has at least one full turn each way, and *losing* if it ends lower than it started.

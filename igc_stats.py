@@ -24,10 +24,23 @@ Cross-country phase
 Altitude
   Only the date header and the fixed B-record fields are used; fixes flagged V
   (no valid GPS position) are skipped.
-  Pressure altitude, unless the file has none (or you pass --gps). All gains and
-  losses are NET: end altitude minus start altitude of a thermal or glide. They
-  never add up fix-to-fix changes, so altimeter noise and logging interval don't
-  inflate them.
+  GPS altitude, unless the file has none (or you pass --pressure). Pressure
+  altitude is referenced to 1013.25 hPa, so on a day with a high or low QNH it can
+  be hundreds of feet from what the altimeter showed, and QNH changes during a
+  long flight; GPS altitude needs no setting. All gains and losses are NET: end
+  altitude minus start altitude of a thermal or glide. They never add up
+  fix-to-fix changes, so altimeter noise and logging interval don't inflate
+  them.
+
+Gain of height
+  As for FAI badges (Silver 1,000 m, Gold 3,000 m, Diamond 5,000 m): the largest
+  climb from a low point to a later high point, after release (the logger's
+  release event, or takeoff if there is none) and never across an engine run. It
+  uses pressure altitude, as badge claims do, and GPS only if the file has no
+  pressure altitude. Without a release event, release is taken as the top of
+  the launch climb: the first altitude peak followed by a 30 m drop. (If an
+  engine run starts within 2 minutes of takeoff, it is the launch.) A claim also needs the recorder's calibration correction,
+  which the file doesn't hold.
 
 Circling
   A fix is circling when it lies inside a stretch of at most 60 s in which the
@@ -83,7 +96,10 @@ import statistics
 import sys
 from datetime import datetime, timedelta
 
-__version__ = "1.5"
+__version__ = "1.6"
+
+RELEASE_DROP_M = 30.0  # no release event: release is the first peak followed by this drop
+SELF_LAUNCH_S = 120.0  # an engine run starting this soon after takeoff is the launch
 
 M_TO_FT = 3.28084
 MS_TO_KT = 1.0 / 0.514444
@@ -134,8 +150,9 @@ def header_value(line):
     return line.split(":", 1)[1].strip() if ":" in line else line[5:].strip()
 
 
-def read_igc(path, use_gps=False):
-    info = {"date": None, "pilot": "", "glider": "", "registration": "", "logger": "", "tz_hours": None}
+def read_igc(path, use_pressure=False):
+    info = {"date": None, "pilot": "", "glider": "", "registration": "", "logger": "", "tz_hours": None,
+            "gps_datum": ""}
     raw = []  # (t, lat, lon, pressure_alt, gps_alt, engine_level)
     info["invalid_fixes"] = 0
     info["engine_codes"] = []
@@ -157,6 +174,8 @@ def read_igc(path, use_gps=False):
                 info["pilot"] = header_value(line)
             elif line.startswith("HFGTY"):
                 info["glider"] = header_value(line)
+            elif line.startswith("HFALG"):
+                info["gps_datum"] = header_value(line)
             elif line.startswith("HFGID"):
                 info["registration"] = header_value(line)
             elif line.startswith("HFFTY"):
@@ -241,13 +260,14 @@ def read_igc(path, use_gps=False):
     has_gps = any(r[4] != 0 for r in raw)
     if not has_pressure and not has_gps:
         raise ValueError("pressure and GPS altitude are zero in every fix, so there is no altitude to use")
-    if use_gps and not has_gps:
-        raise ValueError("--gps given, but GPS altitude is zero in every fix")
-    if use_gps or not has_pressure:
-        info["altitude_source"] = "GPS" + ("" if use_gps else " (file has no pressure altitude)")
+    if use_pressure and not has_pressure:
+        raise ValueError("--pressure given, but pressure altitude is zero in every fix")
+    if has_gps and not use_pressure:
+        datum = f" ({info['gps_datum']} in the file header)" if info["gps_datum"] else ""
+        info["altitude_source"] = f"GPS{datum}"
         fixes = [Fix(t, la, lo, g, e, v, te, p if has_pressure else None, o) for t, la, lo, p, g, e, v, te, o in raw]
     else:
-        info["altitude_source"] = "pressure"
+        info["altitude_source"] = "pressure (1013.25 hPa)" + ("" if use_pressure else "; the file has no GPS altitude")
         fixes = [Fix(t, la, lo, p, e, v, te, p, o) for t, la, lo, p, g, e, v, te, o in raw]
 
     # Logger timestamps (YYYYMMDDhhmmss) -> seconds since flight-date midnight
@@ -295,6 +315,48 @@ def index_at(fixes, t):
 
 
 # ---------------------------------------------------------------- flight window
+
+
+def estimate_release(fixes):
+    """Index of the top of the launch climb: the first altitude peak that is
+    followed by a drop of RELEASE_DROP_M. If the glider climbs on in lift
+    straight off tow, this lands later than the real release, which can only
+    make the gain of height smaller, never count the launch."""
+    alt = (lambda f: f.palt) if any(f.palt for f in fixes) else (lambda f: f.alt)
+    peak = 0
+    for i, f in enumerate(fixes):
+        if alt(f) > alt(fixes[peak]):
+            peak = i
+        elif alt(fixes[peak]) - alt(f) >= RELEASE_DROP_M:
+            return peak
+    return None
+
+
+def gain_of_height(fixes, start, engine_runs):
+    """Largest climb from a low point to a later high point, from fix `start` on,
+    never across an engine run. Uses pressure altitude when the file has it.
+    Returns (gain_m, low_index, high_index, used_pressure) or None."""
+    use_palt = any(f.palt for f in fixes)
+    alt = (lambda f: f.palt) if use_palt else (lambda f: f.alt)
+    # Engine-free stretches after `start`
+    stretches, s = [], start
+    for es, ee in sorted(engine_runs):
+        if ee < s:
+            continue
+        if es > s:
+            stretches.append((s, es))
+        s = max(s, ee + 1)
+    stretches.append((s, len(fixes)))
+    best = None
+    for a, b in stretches:
+        lo = a
+        for j in range(a, b):
+            if alt(fixes[j]) < alt(fixes[lo]):
+                lo = j
+            g = alt(fixes[j]) - alt(fixes[lo])
+            if g > 0 and (best is None or g > best[0]):
+                best = (g, lo, j, use_palt)
+    return best
 
 
 def find_flight(fixes, events):
@@ -542,7 +604,7 @@ def air_lines(p, fixes, segs, net):
 
 
 def summarise(path, args):
-    info, all_fixes, events = read_igc(path, use_gps=args.gps)
+    info, all_fixes, events = read_igc(path, use_pressure=args.pressure)
     i_off, i_land, off_src, land_src = find_flight(all_fixes, events)
     fixes = all_fixes[i_off : i_land + 1]
     tz = info["tz_hours"] or 0.0
@@ -630,9 +692,24 @@ def summarise(path, args):
     p(f"  Flight time     {hms(flight_time)}")
     p(f"  Max altitude    {ft(max_fix.alt)} at {clock(max_fix.t, tz)}")
     rel = events.get("release")
+    ri, rel_src = None, ""
     if rel is not None and fixes[0].t <= rel <= fixes[-1].t:
-        ri = index_at(fixes, rel)
-        p(f"  Release         {clock(rel, tz)}, {ft(fixes[ri].alt - fixes[0].alt)} above takeoff  (logger event)")
+        ri, rel_src = index_at(fixes, rel), "logger event"
+    elif not (engine_runs and fixes[engine_runs[0][0]].t - fixes[0].t <= SELF_LAUNCH_S):
+        ri = estimate_release(fixes)
+        rel_src = "estimated: top of the launch climb"
+    if ri is not None:
+        rel_t = rel if rel_src == "logger event" else fixes[ri].t
+        p(f"  Release         {clock(rel_t, tz)} at {ft(fixes[ri].alt)}  ({rel_src})")
+    gain = gain_of_height(fixes, ri or 0, engine_runs)
+    if gain:
+        g, lo, hi, use_palt = gain
+        alt = (lambda f: f.palt) if use_palt else (lambda f: f.alt)
+        p(f"  Gain of height  {g:,.0f} m ({ft(g)}): low {ft(alt(fixes[lo]))} at {clock(fixes[lo].t, tz)}, "
+          f"high {ft(alt(fixes[hi]))} at {clock(fixes[hi].t, tz)}")
+        src = "pressure altitude" if use_palt else "GPS altitude (no pressure altitude in the file)"
+        after = "release" if ri is not None else "the engine stopped"
+        p(f"                  {src}, after {after}; a badge claim also needs the recorder's calibration")
 
     p()
     if phased:
@@ -825,7 +902,7 @@ def main():
     parser.add_argument("igc_file", nargs="+", help="IGC file(s) to summarise")
     parser.add_argument("-t", "--thermals", action="store_true", help="list every thermal")
     parser.add_argument("-g", "--glides", action="store_true", help="list every glide")
-    parser.add_argument("--gps", action="store_true", help="use GPS altitude instead of pressure altitude")
+    parser.add_argument("--pressure", action="store_true", help="use pressure altitude instead of GPS altitude")
     parser.add_argument(
         "--circle-time", type=positive_float, default=60.0, metavar="SECONDS",
         help="longest time a full turn may take and still count as circling (default: 60)",
